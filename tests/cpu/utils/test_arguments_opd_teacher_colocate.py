@@ -76,6 +76,11 @@ def test_sft_invalid_multimodal_strategy_option(arguments_module, argv, expected
 def _opd_args() -> SimpleNamespace:
     return SimpleNamespace(
         loss_type="grpo",
+        lora_rank=0,
+        lora_target_modules=None,
+        lora_scope="all",
+        lora_merge_mode=False,
+        lora_adapter_mode=False,
         task_type="causal_lm",
         num_labels=None,
         eval_config=None,
@@ -91,6 +96,7 @@ def _opd_args() -> SimpleNamespace:
         kl_coef=0.0,
         kl_loss_coef=0.0,
         use_kl_loss=False,
+        dpo_beta=0.1,
         ref_load="/student",
         opd_teacher_timeout_s=600,
         opd_log_prob_top_k=0,
@@ -182,6 +188,7 @@ def _opd_args() -> SimpleNamespace:
         genrm_engine_config=None,
         genrm_sampling_config=None,
         colocate=False,
+        colocate_expert_weight_routing=False,
         hybrid=False,
         fully_async=False,
         sft_chunked_logits=False,

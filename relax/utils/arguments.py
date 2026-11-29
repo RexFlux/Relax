@@ -3209,7 +3209,7 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     # gets a per-model-family default from its adapter. Resolve the Megatron
     # fallback here so every downstream Megatron consumer keeps seeing a concrete
     # list, and leave it None for fsdp so the actor can defer to the adapter.
-    if getattr(args, "lora_target_modules", None) is None and args.train_backend not in ("fsdp", "fsdp_turbo"):
+    if args.lora_target_modules is None and args.train_backend not in ("fsdp", "fsdp_turbo"):
         args.lora_target_modules = ["linear_qkv", "linear_proj"]
 
     if args.train_backend == "fsdp_turbo" and args.lora_rank > 0:
@@ -3235,7 +3235,7 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
     if not skip_sglang:
         sglang_validate_args(args)
 
-    if getattr(args, "colocate_expert_weight_routing", False) and (
+    if args.colocate_expert_weight_routing and (
         args.train_backend != "megatron" or not args.colocate or args.megatron_to_hf_mode != "bridge"
     ):
         raise ValueError("--colocate-expert-weight-routing requires colocated Megatron Bridge training")
@@ -3417,7 +3417,7 @@ def _normalize_mtp_only_training_args(args) -> None:
         conflicts.append("--only-train-params-name-list")
     if getattr(args, "freeze_params_name_list", None):
         conflicts.append("--freeze-params-name-list")
-    if getattr(args, "lora_rank", 0) > 0:
+    if args.lora_rank > 0:
         conflicts.append("--lora-rank")
     if args.sft_chunked_logits:
         conflicts.append("--sft-chunked-logits")
@@ -3667,7 +3667,7 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
             f"--advantage-estimator {estimator} supports synchronous colocate training only; "
             "--fully-async and --hybrid are not supported because normalization requires a closed global batch."
         )
-    if not getattr(args, "colocate", False):
+    if not args.colocate:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --colocate.")
     if getattr(args, "context_parallel_size", 1) != 1:
         raise ValueError(f"--advantage-estimator {estimator} currently requires --context-parallel-size 1.")
@@ -3678,9 +3678,9 @@ def _validate_reinforce_plus_plus_args(args, is_offline: bool) -> None:
         )
 
     kl_coef = getattr(args, "kl_coef", 0.0)
-    kl_loss_coef = getattr(args, "kl_loss_coef", 0.0)
-    kl_loss_type = getattr(args, "kl_loss_type", "k1")
-    use_kl_loss = getattr(args, "use_kl_loss", False)
+    kl_loss_coef = args.kl_loss_coef
+    kl_loss_type = args.kl_loss_type
+    use_kl_loss = args.use_kl_loss
 
     if estimator == "reinforce_plus_plus":
         if kl_coef <= 0:
@@ -3755,7 +3755,7 @@ def _validate_lora_vision_scope(args) -> None:
     Only adapter mode is affected. Merge mode folds the adapter into the base weights
     and syncs those, so the engine never sees LoRA at all and any scope is safe.
     """
-    if not getattr(args, "lora_adapter_mode", False) or getattr(args, "lora_scope", "all") != "all":
+    if not args.lora_adapter_mode or args.lora_scope != "all":
         return
 
     hf_checkpoint = getattr(args, "hf_checkpoint", None)
@@ -3794,7 +3794,7 @@ def validate_kl_coefficients(args: argparse.Namespace) -> None:
 def _normalize_sync_ppo_kl_args(args) -> bool:
     """Disable KL options that have no ref-logprob producer in sync PPO."""
     is_sync_ppo = getattr(args, "use_critic", False) and not args.fully_async and not args.hybrid
-    if not is_sync_ppo or (not getattr(args, "use_kl_loss", False) and getattr(args, "kl_coef", 0.0) == 0):
+    if not is_sync_ppo or (not args.use_kl_loss and getattr(args, "kl_coef", 0.0) == 0):
         return False
 
     args.use_kl_loss = False
@@ -4229,18 +4229,18 @@ def relax_validate_args(args):
     if args.max_staleness < 0:
         raise ValueError("--max-staleness must be >= 0.")
 
-    if getattr(args, "lora_rank", 0) > 0 and not is_i2i_sft(args):
-        if getattr(args, "lora_merge_mode", False) and getattr(args, "lora_adapter_mode", False):
+    if args.lora_rank > 0 and not is_i2i_sft(args):
+        if args.lora_merge_mode and args.lora_adapter_mode:
             raise ValueError(
                 "--lora-merge-mode and --lora-adapter-mode are mutually exclusive; pick one LoRA rollout path."
             )
-        if getattr(args, "lora_adapter_mode", False) and getattr(args, "sglang_dp_size", 1) != 1:
+        if args.lora_adapter_mode and getattr(args, "sglang_dp_size", 1) != 1:
             raise ValueError(
                 "--lora-adapter-mode requires --sglang-dp-size 1 (SGLang dynamic LoRA loading does not "
                 "support dp_size > 1)."
             )
         _validate_lora_vision_scope(args)
-        if "router" in getattr(args, "lora_target_modules", []) and not getattr(args, "lora_adapter_mode", False):
+        if "router" in args.lora_target_modules and not args.lora_adapter_mode:
             # Merge folds each adapter into its base via LoRAMerge, which only transforms
             # LoRALinear modules; the router uses LoRATopKRouter, so its adapter would be
             # silently dropped at sync time. Fail loud instead of training a router LoRA that
@@ -4251,7 +4251,7 @@ def relax_validate_args(args):
                 "the router adapter (LoRAMerge skips non-LoRALinear modules). Remove 'router' from "
                 "--lora-target-modules or switch to --lora-adapter-mode."
             )
-        if not getattr(args, "lora_merge_mode", False) and not getattr(args, "lora_adapter_mode", False):
+        if not args.lora_merge_mode and not args.lora_adapter_mode:
             logger.info(
                 "LoRA enabled (lora_rank=%d): forcing --lora-merge-mode (default supported LoRA rollout path).",
                 args.lora_rank,
@@ -4551,7 +4551,7 @@ def relax_validate_args(args):
         # since a sequence is split across CP ranks) must be able to hold the longest
         # possible single sample (rollout_max_context_len). Otherwise an over-long
         # sample produces an oversized micro-batch that OOMs mid-training.
-        max_ctx_len = getattr(args, "rollout_max_context_len", None)
+        max_ctx_len = args.rollout_max_context_len
         if max_ctx_len is not None:
             cp_size = getattr(args, "context_parallel_size", 1)
             token_budget = args.max_tokens_per_gpu * cp_size
@@ -4868,11 +4868,7 @@ def relax_validate_args(args):
         f"rollout_batch_size {args.rollout_batch_size}"
     )
 
-    if (
-        args.over_sampling_batch_size > args.rollout_batch_size
-        and not args.fully_async
-        and not getattr(args, "partial_rollout", False)
-    ):
+    if args.over_sampling_batch_size > args.rollout_batch_size and not args.fully_async and not args.partial_rollout:
         # Without fully_async/partial_rollout there is no next-step carry path for the
         # over-sampled surplus, so the extra completed groups are discarded each step
         # rather than reused. Surface this so it is not mistaken for free throughput.
