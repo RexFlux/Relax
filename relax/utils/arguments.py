@@ -470,6 +470,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--keep-train-process-groups",
+                action="store_true",
+                help="Keep Megatron Actor training communication groups across Colocate steps with selective offload.",
+            )
+            parser.add_argument(
                 "--disable-weights-backuper",
                 action="store_false",
                 dest="enable_weights_backuper",
@@ -1159,6 +1164,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             # update weight
+            parser.add_argument(
+                "--use-direct-gpu-weight-sync",
+                action="store_true",
+                help="In colocate mode, sync rollout weights directly from actor GPU weights "
+                "while backing them up to CPU.",
+            )
             parser.add_argument(
                 "--update-weight-buffer-size",
                 type=int,
@@ -3222,6 +3233,9 @@ def _parse_args_impl(add_custom_arguments=None, *, model_source=None):
 
     relax_validate_args(args)
 
+    if args.train_backend != "megatron" and args.keep_train_process_groups:
+        raise ValueError("--keep-train-process-groups requires --train-backend megatron")
+
     if args.train_backend == "fsdp":
         from relax.backends.fsdp.arguments import validate_generative_config
 
@@ -4928,6 +4942,13 @@ def relax_validate_args(args):
     # Custom YAML is applied late and may override any checkpoint or MTP option, so
     # validate these modes only after those overrides settle.
     validate_save_lora_only_args(args)
+    if (
+        not args.debug_rollout_only
+        and getattr(args, "custom_megatron_init_path", None) == "relax.backends.megatron.async_checkpoint.install"
+    ):
+        from relax.backends.megatron.async_checkpoint import validate_args as validate_async_checkpoint_args
+
+        validate_async_checkpoint_args(args)
     _normalize_mtp_detach_paths(args)
     _normalize_mtp_only_training_args(args)
 
