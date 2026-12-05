@@ -80,6 +80,7 @@ def _read_stage_ends(path: Path) -> list[dict]:
 
 def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
         "agentic_obs_train_generation_id": "generation",
@@ -98,6 +99,9 @@ def _obs_args(tmp_path: Path, **overrides: Any) -> Namespace:
         "rollout_skip_special_tokens": False,
         "eval_reward_key": None,
         "sglang_enable_deterministic_inference": False,
+        "advantage_estimator": "grpo",
+        "debug_train_only": False,
+        "train_backend": "megatron",
         "kl_coef": 0.0,
         "true_on_policy_mode": False,
         "use_rollout_logprobs": False,
@@ -352,7 +356,7 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
         for i, export_id in enumerate(export_ids)
     ]
 
-    off = Namespace(**base, dump_agentic_obs=None)
+    off = Namespace(**base, dump_agentic_obs=None, train_backend="megatron")
     assert agentic_obs_enabled(off) is False
     assert "sample_export_ids" not in convert_samples_to_train_data(off, samples)
     assert "sample_export_ids" not in build_data_fields(off)
@@ -363,7 +367,7 @@ def test_export_id_column_is_gated_on_the_flag(tmp_path) -> None:
     _emit_update(off, 8, _rollout_data([5]))
     assert not list(tmp_path.iterdir())
 
-    on = Namespace(**base, dump_agentic_obs=str(tmp_path))
+    on = Namespace(**base, dump_agentic_obs=str(tmp_path), train_backend="megatron")
     assert agentic_obs_enabled(on) is True
     converted = convert_samples_to_train_data(on, samples)
     assert converted["sample_export_ids"] == export_ids
@@ -478,6 +482,7 @@ def _rollout_data(export_ids: list[int], **overrides: Any) -> dict[str, Any]:
 
 def _train_args(tmp_path: Path, **overrides: Any) -> Namespace:
     args = {
+        "use_opd": False,
         "dump_agentic_obs": str(tmp_path),
         "agentic_obs_run_id": "run_test",
         "agentic_obs_train_generation_id": "generation",
