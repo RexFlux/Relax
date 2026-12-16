@@ -95,6 +95,13 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"expected a non-negative integer, got {value!r}")
+    return parsed
+
+
 def _step_or_epoch_interval(value: str) -> int | str:
     return "epoch" if value == "epoch" else int(value)
 
@@ -737,7 +744,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Carve a held-out eval split from --prompt-data instead of providing a separate "
                     "--eval-prompt-data. A value <1 is treated as a fraction of the train dataset "
-                    "(e.g. 0.05 → 5%); a value ≥1 is treated as an absolute sample count. "
+                    "(e.g. 0.05 → 5%%); a value ≥1 is treated as an absolute sample count. "
                     "Rows are randomly split once using --seed; held-out rows are excluded from every "
                     "training epoch. Mutually exclusive with --eval-prompt-data."
                 ),
@@ -1761,6 +1768,16 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Enable agentic rollout mode. Automatically sets --rollout-function-path to the agentic rollout entry point.",
             )
             parser.add_argument(
+                "--agentic-max-resamples",
+                type=_nonnegative_int,
+                default=1,
+                help=(
+                    "Maximum additional generation attempts per uncommitted Agentic model segment after an "
+                    "ordinary SGLang router call_upstream_request_error. Each resample requires confirmation "
+                    "of the previous RID's cancellation. Defaults to 1. Set to 0 to disable resampling."
+                ),
+            )
+            parser.add_argument(
                 "--agent-command",
                 type=str,
                 default=None,
@@ -1820,6 +1837,15 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Maximum number of resident training groups across Prepare and Runtime. "
                     "If unset, defaults to over_sampling_batch_size."
+                ),
+            )
+            parser.add_argument(
+                "--agentic-session-shard-count",
+                type=int,
+                default=None,
+                help=(
+                    "SessionShard and Serve replica count. When set, requires exactly one Shard per alive GPU "
+                    "worker and verifies node coverage. If unset, preserves the legacy 16-Shard SPREAD placement."
                 ),
             )
             parser.add_argument(
@@ -2296,7 +2322,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--get-mismatch-metrics",
                 action="store_true",
                 default=False,
-                help="Whether to calculate the mismatch metrics.",
+                help="Report train/rollout mismatch metrics. Only --use-tis applies the callback's loss and masks.",
             )
             parser.add_argument(
                 "--reset-optimizer-states",
@@ -2364,6 +2390,43 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 "--use-rollout-sampling-replay",
                 action="store_true",
                 help="Replay SGLang's truncated sampling support when scoring tokens with the Megatron actor.",
+            )
+            parser.add_argument(
+                "--routing-replay-allow-mismatch",
+                action="store_true",
+                default=False,
+                help="fsdp_turbo rollout routing replay: when the recorded and training "
+                "token layouts disagree, log a warning and fall back to the router's own "
+                "top-k instead of raising. Default is strict.",
+            )
+            parser.add_argument(
+                "--routing-replay-log-steps",
+                type=int,
+                default=0,
+                help="fsdp_turbo rollout routing replay: log the replay shape for the "
+                "first N replay setups/microbatches (0 disables).",
+            )
+            parser.add_argument(
+                "--routing-replay-dump-dir",
+                type=str,
+                default=None,
+                help="fsdp_turbo rollout routing replay: dump the first microbatch's "
+                "per-layer routing ids to this directory for debugging.",
+            )
+            parser.add_argument(
+                "--routing-replay-num-layers",
+                type=int,
+                default=None,
+                help="fsdp_turbo rollout routing replay: override the decoder layer "
+                "count used to validate routed-expert shapes (default: read the "
+                "HF text_config; set this for layer-reduced smoke runs).",
+            )
+            parser.add_argument(
+                "--routing-replay-topk",
+                type=int,
+                default=None,
+                help="fsdp_turbo rollout routing replay: override the MoE top-k used "
+                "to validate routed-expert shapes (default: read the HF text_config).",
             )
             parser.add_argument(
                 "--use-rollout-indexer-replay",
@@ -2466,7 +2529,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help=(
                     "Log statistics of the category of reward, such as why the reward function considers it as failed. "
-                    "Specify the key in the reward dict using this argument.",
+                    "Specify the key in the reward dict using this argument."
                 ),
             )
             parser.add_argument("--wandb-run-id", type=str, default=None)
@@ -2778,14 +2841,8 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=64,
                 help=(
-                    "Maximum number of concurrent reward computations (per sample; "
-                    "group_rm=False scores by sample). This controls the global "
-                    "asyncio.Semaphore that limits how many reward tasks run at once. "
-                    "Reward counts by sample, so over_sampling=N groups x n_samples = N*ns "
-                    "samples per step flow through this gate. Each sample fans out to several "
-                    "LLM judges, so when raising this keep it within the upstream judge "
-                    "endpoint concurrency (see reward_config *.yaml max_concurrency). "
-                    "Default 64; set explicitly on the launch command when over-sampling."
+                    "Maximum concurrent reward calls per caller process. A custom batch or group counts as one "
+                    "call. When using an external judge, size this limit for the judge's concurrency."
                 ),
             )
             parser.add_argument(
@@ -2793,10 +2850,41 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 type=int,
                 default=16,
                 help=(
-                    "Number of Ray RewardWorker actors for CPU-bound / thread-unsafe "
-                    "reward functions (e.g. deepscaler, math_verify). Each worker runs "
+                    "Number of Ray RewardWorker actors per pool for synchronous reward functions "
+                    "(e.g. deepscaler, math_verify). Ray spreads the actors across eligible nodes. Each worker runs "
                     "in a separate process to avoid blocking the async event loop and "
                     "to isolate thread-unsafe libraries. Default: 16."
+                ),
+            )
+            parser.add_argument(
+                "--async-eval-reward-num-workers",
+                type=_positive_int,
+                metavar="N",
+                default=None,
+                help=(
+                    "Number of worker processes for synchronous rewards scored in the background during eval. "
+                    "Custom rewards must declare reward_func.supports_async_eval = True. "
+                    "Inline synchronous rewards use the training pool. Defaults to --reward-num-workers."
+                ),
+            )
+            parser.add_argument(
+                "--reward-worker-max-concurrency",
+                type=_positive_int,
+                default=1,
+                help=(
+                    "Maximum concurrent synchronous custom reward calls per worker process (default: 1). "
+                    "Set above 1 only for thread-safe functions to run calls on separate threads. "
+                    "Each worker runs built-in synchronous rewards serially."
+                ),
+            )
+            parser.add_argument(
+                "--reward-worker-startup-concurrency",
+                type=_nonnegative_int,
+                default=16,
+                help=(
+                    "Maximum number of synchronous reward actors to start in one batch per pool. "
+                    "Wait for a batch to become ready before submitting the next. "
+                    "Set to 0 to submit the entire pool at once."
                 ),
             )
             return parser
@@ -2817,6 +2905,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
               top_k (int, -1) — top-k sampling (-1 disables)
               max_response_len (int, 4096) — maximum response length
             """
+            parser.add_argument(
+                "--genrm-backend",
+                choices=("model", "rollout"),
+                default="model",
+                help="Use a dedicated GenRM model or reuse the fully-async Rollout model.",
+            )
             parser.add_argument(
                 "--genrm-model-path",
                 type=str,
@@ -3390,6 +3484,18 @@ def _resolve_genrm_instances(args) -> dict:
     ``sampling_config``.
     """
     instances = args.genrm_instances
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        if instances is not None or args.genrm_model_path is not None or args.genrm_engine_config is not None:
+            raise ValueError("--genrm-backend rollout cannot configure a dedicated GenRM engine.")
+        if not args.fully_async or args.hybrid or args.train_backend != "megatron":
+            raise ValueError("--genrm-backend rollout requires pure fully-async Megatron training.")
+        if args.rollout_external or args.debug_train_only or args.debug_rollout_only:
+            raise ValueError("--genrm-backend rollout requires managed training and Rollout services.")
+        if args.lora_rank > 0 and args.lora_adapter_mode:
+            raise ValueError("--genrm-backend rollout requires merged weights when training with LoRA.")
+        args._genrm_rollout_state_name = f"rollout-judge-{uuid.uuid4().hex}"
+        args.genrm_num_gpus = 0
+        return {}
     if instances is not None:
         if not isinstance(instances, dict) or not instances:
             raise ValueError("--genrm-instances must be a non-empty JSON object.")
@@ -3442,6 +3548,11 @@ def _resolve_genrm_instances(args) -> dict:
 
 def _validate_genrm_resource_config(args, instance_specs: dict) -> None:
     """Require the GenRM placement-group budget to match all instances."""
+    if getattr(args, "genrm_backend", "model") == "rollout":
+        resource = (args.resource or {}).get("genrm")
+        if resource is None or tuple(resource) != (1, 0):
+            raise ValueError("--genrm-backend rollout requires --resource['genrm'] = [1, 0].")
+        return
     if not instance_specs:
         return
     resource = args.resource or {}
@@ -3486,6 +3597,46 @@ def _supports_mtp_repeated_layer(args) -> bool:
     return hasattr(TransformerConfig, "mtp_use_repeated_layer") and (
         build_layers_code is not None and "mtp_use_repeated_layer" in build_layers_code.co_names
     )
+
+
+def _normalize_routing_replay_model_shape(args) -> None:
+    """Fill ``num_layers``/``moe_router_topk`` for backends whose parser lacks
+    them.
+
+    SGLang's routed-experts decoder (``sglang_rollout.py``) needs the model
+    shape to validate ``meta_info["routed_experts"]``.  The Megatron parser
+    defines these flags; fsdp_turbo does not, so read them from the HF config
+    when rollout routing replay is enabled.  Layer-reduced smoke runs can pass
+    ``--routing-replay-num-layers``/``--routing-replay-topk`` explicitly.
+    """
+    if not getattr(args, "use_rollout_routing_replay", False):
+        return
+    num_layers = getattr(args, "routing_replay_num_layers", None) or getattr(args, "num_layers", None)
+    topk = getattr(args, "routing_replay_topk", None) or getattr(args, "moe_router_topk", None)
+    if num_layers and topk:
+        # Megatron already parsed both; keep the CLI values (and honor explicit
+        # routing-replay overrides) instead of replacing them from the config.
+        args.num_layers = int(num_layers)
+        args.moe_router_topk = int(topk)
+        return
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+    text_config = getattr(config, "text_config", config)
+    if not num_layers:
+        num_layers = getattr(text_config, "num_hidden_layers", None)
+    if not topk:
+        topk = getattr(text_config, "num_experts_per_tok", None)
+        if topk is None:
+            topk = getattr(text_config, "moe_router_topk", None)
+    if not num_layers or not topk:
+        raise ValueError(
+            "--use-rollout-routing-replay needs num_layers and moe_router_topk; "
+            f"cannot infer them from {args.hf_checkpoint} text_config. "
+            "Pass --routing-replay-num-layers/--routing-replay-topk explicitly."
+        )
+    args.num_layers = int(num_layers)
+    args.moe_router_topk = int(topk)
 
 
 def _normalize_mtp_only_training_args(args) -> None:
@@ -3712,6 +3863,9 @@ def _validate_agentic_rollout_args(args) -> None:
             raise ValueError(f"--agent-env entry must include a non-empty key, got {item!r}.")
         if key.startswith("RELAX_"):
             raise ValueError(f"--agent-env does not allow reserved key {key!r}.")
+    shard_count = getattr(args, "agentic_session_shard_count", None)
+    if shard_count is not None and shard_count <= 0:
+        raise ValueError("--agentic-session-shard-count must be > 0.")
     runtime_groups = args.agentic_runtime_groups
     if runtime_groups is not None:
         prepare_groups = args.agentic_prepare_groups
@@ -4166,6 +4320,8 @@ def apply_custom_config_overrides(args) -> None:
     if "sft_objective" in data:
         raise ValueError("sft_objective has been removed; select the training objective with --loss-type instead.")
     for k, v in data.items():
+        if k == "async_eval_reward_num_workers" and v is not None and (type(v) is not int or v < 1):
+            raise ValueError(f"{k} in --custom-config-path must be a positive integer or null, got {v!r}.")
         if hasattr(args, k):
             logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
         setattr(args, k, v)
@@ -4339,10 +4495,12 @@ def relax_validate_args(args):
             raise ValueError(
                 "--lora-merge-mode and --lora-adapter-mode are mutually exclusive; pick one LoRA rollout path."
             )
-        if args.lora_adapter_mode and getattr(args, "sglang_dp_size", 1) != 1:
+        if args.lora_adapter_mode and (
+            getattr(args, "sglang_dp_size", 1) != 1 or getattr(args, "sglang_attn_dp_size", 1) != 1
+        ):
             raise ValueError(
-                "--lora-adapter-mode requires --sglang-dp-size 1 (SGLang dynamic LoRA loading does not "
-                "support dp_size > 1)."
+                "--lora-adapter-mode requires --sglang-dp-size 1 and --sglang-attn-dp-size 1 "
+                "because Relax loads an unpinned adapter."
             )
         _validate_lora_vision_scope(args)
         if "router" in args.lora_target_modules and not args.lora_adapter_mode:
@@ -4621,15 +4779,10 @@ def relax_validate_args(args):
         if args.use_rollout_logprobs:
             assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
 
-        if args.get_mismatch_metrics and args.advantage_estimator != "score_centering":
-            assert args.custom_tis_function_path is not None, (
-                "custom_tis_function_path must be set when get_mismatch_metrics is set"
+        if args.get_mismatch_metrics and args.use_rollout_logprobs and args.advantage_estimator != "score_centering":
+            logger.info(
+                "Computing mismatch metrics with --use-rollout-logprobs requires an extra training forward pass."
             )
-
-            if args.use_rollout_logprobs:
-                logger.info(
-                    "get_mismatch_metrics is set; For metrics calculation, the log probs will still be recomputed by training engine. One more forward pass will be applied."
-                )
 
     if args.use_dynamic_batch_size:
         assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
@@ -5036,6 +5189,12 @@ def relax_validate_args(args):
         args.use_routing_replay = True
 
     apply_custom_config_overrides(args)
+    if getattr(args, "async_eval_reward_num_workers", None) is not None and args.disable_eval_async_judge:
+        logger.warning(
+            "Ignoring --async-eval-reward-num-workers=%s because "
+            "--disable-eval-async-judge is set. Inline synchronous scoring uses --reward-num-workers.",
+            args.async_eval_reward_num_workers,
+        )
     if args.loss_type == "sft" and args.task_type == "causal_lm" and args.custom_dataset_class_path:
         from relax.utils.training.metadata_metrics import metadata_metrics_enabled
 
@@ -5043,6 +5202,8 @@ def relax_validate_args(args):
             raise ValueError(
                 "sft_metric_groups requires the built-in dataset. Remove --custom-dataset-class or disable grouping."
             )
+    if args.use_rollout_routing_replay:
+        _normalize_routing_replay_model_shape(args)
     if args.task_type == "embedding":
         from relax.utils.training.embedding import validate_embedding_args
 

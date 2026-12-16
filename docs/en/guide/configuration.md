@@ -68,7 +68,7 @@ For the eight-node recipe, set `MASTER_ADDR` to the head node name, `POD_NAME` t
 Use a distinct image tag for Turbo:
 
 ```bash
-docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+docker build -f docker/Dockerfile.npu_turbo -t relax-turbo:cann92 .
 ```
 
 If selecting this Dockerfile through Makefile, also specify a distinct `ASCEND_DEV_IMAGE` on the command line to avoid reusing the default NPU image tag.
@@ -201,7 +201,7 @@ To carry the model weights forward to the current runtime, [export standard Hugg
 | `--update-weight-buffer-size` | int | 512MB | Buffer size for weight updates in bytes. Updates weights in chunks, useful for MoE models |
 | `--update-weights-interval` | int | 1 | Weight update interval |
 | `--keep-old-actor` | flag | False | Whether to keep Rollout model during training |
-| `--use-shard-p2p-weight-sync` | flag | False | Enable CUDA Megatron Colocate Shard P2P weight sync (falls back to native sync if admission checks fail). See [Shard P2P Colocate Weight Sync](./shard-p2p-weight-sync.md) |
+| `--use-shard-p2p-weight-sync` | flag | False | Enable CUDA Megatron Shard P2P weight sync for Colocate, Fully Async, and Hybrid modes (falls back to native sync if admission checks fail). See [Shard P2P Weight Sync](./shard-p2p-weight-sync.md) |
 | `--shard-p2p-staging-buffer-size` | int | 128 | Per-slot fixed double-buffer size in MiB for Shard P2P (try `64` or `32` on memory-tight jobs) |
 | `--check-shard-p2p-weight-consistency` | flag | False | Run a full 64-bit bitwise audit against native Bridge on initial Shard P2P sync (`v=1`) |
 
@@ -418,6 +418,7 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 |-----------|------|---------|-------------|
 | `--use-routing-replay` | flag | False | Enable Routing Replay ([paper](https://arxiv.org/abs/2507.18071)) |
 | `--use-rollout-routing-replay` | flag | False | Enable Rollout Routing Replay ([paper](https://arxiv.org/abs/2510.11370)). Automatically enables `--use-routing-replay` |
+| `--use-rollout-sampling-replay` | flag | False | Enable Sampling Replay to compute Actor logprobs over the sampling mask recorded at rollout. Requires Megatron `policy_loss`, a positive `--rollout-top-k`, and `--sglang-sampling-backend pytorch`. See [Sampling Replay](../examples/algorithms.md#sampling-replay) and [Replay Manager](./replay-manager.md). |
 | `--use-opsm` | flag | False | Enable Off-Policy Sequence Masking (OPSM) |
 | `--opsm-delta` | float | 1e-4 | OPSM threshold |
 
@@ -427,7 +428,7 @@ PPO currently supports synchronous colocate mode and requires `critic` and `adva
 |-----------|------|---------|-------------|
 | `--reset-optimizer-states` | flag | False | Whether to reset optimizer state after each Rollout |
 | `--use-rollout-entropy` | flag | False | Whether to compute entropy when calculating logprobs. Used for special loss mask |
-| `--get-mismatch-metrics` | flag | False | Whether to compute mismatch metrics. Requires setting `--custom-tis-function-path` |
+| `--get-mismatch-metrics` | flag | False | Report train/rollout mismatch using built-in metrics or an optional `--custom-tis-function-path`. Only `--use-tis` applies the callback's loss and masks |
 
 ---
 
@@ -577,7 +578,10 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--rm-type-infer` | flag | False | Infer the reward type from the sample label via registered matchers when no explicit type is set; conflicts warn and the explicit type wins |
 | `--custom-rm-path` | str | None | Custom reward function path. A single-sample function receives one sample; a batched/group function receives the complete sample list and returns one result per sample. Bypasses format-aware routing |
 | `--reward-max-concurrency` | int | 64 | Maximum concurrent reward calls in each caller process. One custom batch/group invocation counts as one call |
-| `--reward-num-workers` | int | 16 | Number of Ray actors used to run synchronous rewards. Async custom rewards do not use these workers |
+| `--reward-num-workers` | int | 16 | Number of Ray actors per synchronous reward pool. Ray spreads them across eligible nodes where possible. Async custom rewards run in the caller process |
+| `--async-eval-reward-num-workers` | int | Inherits `--reward-num-workers` | Number of workers for synchronous reward functions during background eval (minimum 1). Inline synchronous scoring uses the training pool. If set together with `--disable-eval-async-judge`, Relax warns at startup and ignores the worker count for eval |
+| `--reward-worker-max-concurrency` | int | 1 | Maximum simultaneous synchronous custom reward calls per worker process. Set above 1 to run thread-safe custom functions on separate threads. Functions that need exclusive access or the main thread require 1 |
+| `--reward-worker-startup-concurrency` | int | 16 | Maximum actors per startup batch in each synchronous reward pool. Each batch must be ready before the next is submitted. Set to 0 to submit the whole pool at once |
 | `--reward-key` | str | None | Key to extract reward value when reward function returns dict |
 | `--eval-reward-key` | str | None | Reward key for evaluation. When None, equals `--reward-key` |
 | `--group-rm` | flag | False | Whether to compute reward for entire group |
@@ -585,17 +589,40 @@ These flags configure reward computation for generated rollout samples. Use `--l
 | `--custom-reward-post-process-path` | str | None | Custom reward postprocessing function path. Default is GRPO normalization |
 | `--custom-convert-samples-to-train-data-path` | str | None | Custom function to convert samples to training data. Signature: `def convert_samples_to_train_data(args, samples) -> dict` |
 
+A thread-safe synchronous reward function that waits for an external judge can use `--reward-num-workers 96 --reward-worker-max-concurrency 2`. Each process can run two calls on separate threads. To let one caller use all 192 slots, set `--reward-max-concurrency` to at least 192.
+
+When a job enables worker threads and also calls built-in synchronous rewards, Relax creates a separate pool for the built-in functions on demand. Each worker in that pool runs one call at a time.
+
+For an agent-backed group reward, set `--group-rm --custom-rm-path package.module.score_group`. The async hook receives the sample list. Build a `GroupRequest` in that order with a unique candidate ID for each row. Return `await runtime.evaluate(request)` from a `relax.engine.judges.BridgeRuntime`. The hook owns its providers, aggregation policy and runtime lifetime. Each accepted candidate payload must have a numeric `reward` field, or the configured `--reward-key` (preserving the payload as a dict). A rejected group raises `RewardExecutionError` unless the hook handles that outcome explicitly.
+
 ---
 
 ## GenRM (Generative Reward Model)
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
+| `--genrm-backend` | str | `model` | Use a dedicated model or reuse the managed Rollout engine with `rollout` |
 | `--genrm-model-path` | str | None | GenRM model path. Enables GenRM when set |
 | `--genrm-num-gpus` | int | 1 | Total GPUs for GenRM |
 | `--genrm-num-gpus-per-engine` | int | 1 | GPUs per GenRM engine instance |
 | `--genrm-engine-config` | json | None | GenRM engine initialization parameters. Example: `'{"dp_size": 1, "pp_size": 1, "max_total_tokens": 8192}'` |
 | `--genrm-sampling-config` | json | None | GenRM sampling parameters. Available keys: `temperature` (default 0.1), `top_p` (default 1.0), `top_k` (default -1), `max_response_len` (default 4096) |
+
+Set `--genrm-backend rollout` for a fully asynchronous Megatron job with a managed Rollout service.
+Include the GenRM role as `"genrm": [1, 0]` in `--resource` and leave dedicated model and engine settings
+unset. This mode serves generation through `/generate` and non-streaming `/v1/chat/completions` using the
+first configured Rollout policy model, including image messages supported by that model. Shared scoring
+resumes after successful weight publication. This supports full-weight updates and merged LoRA.
+On `/generate`, omit `route_key` or use `__default__`. Other keys return HTTP 422.
+Shared scoring requires every policy engine to receive the published weights. Disable the autoscaler
+when using this backend. Manual scale-out requests return HTTP 409.
+
+Standard and Agentic training rollouts report `perf/genrm_calls/sum`, `perf/genrm_attempts/sum`, and
+`perf/genrm_time/{sum,mean,max}` for client calls in the rollout process. Each completed call counts once,
+including all HTTP attempts and backoff time in its duration (seconds). An Agentic call that spans steps
+counts in the window in which it finishes. Evaluation and calls made inside separate Ray reward workers
+are excluded. Use `GenRMClient.chat_completions()` to include OpenAI-style Judge requests.
+Partial GenRM counts each dispatched chunk and skips replayed results.
 
 ---
 
