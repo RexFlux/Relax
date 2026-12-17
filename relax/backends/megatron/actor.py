@@ -950,6 +950,30 @@ class MegatronTrainRayActor(TrainRayActor):
             return
         self.weights_backuper.backup("actor", on_device=getattr(self, "_weights_backup_on_device", False))
 
+    def _consumed_weight_version(self) -> str | None:
+        """Weight version the actor consumed, per weight-management mode.
+
+        Colocate/hybrid track it on weight_updater. Pure fully-async reads the
+        backend, but which counter matters: managed LoRA publication labels
+        generation from its own version sequence (``session.lora_binding
+        .version_id``) and only advances the engine default on the publications
+        it confirms, so consumption must read the same publisher — a
+        ``capacity_skipped`` step keeps serving the previous version. The
+        traditional NCCL path uses the backend's published ordinal, which the
+        rollout engine echoes back in ``meta_info``. Offline SFT publishes no
+        weights.
+        """
+        updater = getattr(self, "weight_updater", None)
+        if updater is not None:
+            return str(updater.weight_version)
+        engine_client = getattr(self, "checkpoint_engine_client", None)
+        if engine_client is not None:
+            # create_client() constructs the backend at startup, so it always
+            # exists here; a ``None`` version means no publication is confirmed yet.
+            version = engine_client.backend.published_weight_version
+            return str(version) if version is not None else None
+        return None
+
     @timer
     @tracing.traced("relax.actor.offload")
     def sleep(self, keep_process_groups: bool = False) -> None:
@@ -1142,10 +1166,14 @@ class MegatronTrainRayActor(TrainRayActor):
         from relax.utils.quant_cast import resolve_receiver_quantization_config
 
         args = self.args
+        if args.debug_train_only:
+            return None
+
         default_path = args.sglang_hf_checkpoint or args.hf_checkpoint
         global_overrides = getattr(args, "sglang_json_model_override_args", None)
         global_quantization = getattr(args, "sglang_quantization", None)
         recipients = [("default", default_path, global_overrides, global_quantization)]
+        engine_overrides = {}
         if getattr(args, "sglang_config", None) is not None:
             from relax.distributed.ray.rollout import _resolve_sglang_config
 
@@ -1159,16 +1187,20 @@ class MegatronTrainRayActor(TrainRayActor):
                 for index, group in enumerate(model.engine_groups):
                     if group.worker_type == "placeholder":
                         continue
+                    name = f"{model.name}/{index}:{group.worker_type}"
+                    engine_overrides[name] = group.overrides
                     recipients.append(
                         (
-                            f"{model.name}/{index}:{group.worker_type}",
+                            name,
                             group.overrides["model_path"],
                             group.overrides.get("json_model_override_args", global_overrides),
                             group.overrides.get("quantization", global_quantization),
                         )
                     )
 
-        return resolve_receiver_quantization_config(args, self.hf_config, recipients)
+        return resolve_receiver_quantization_config(
+            args, self.hf_config, recipients, engine_overrides=engine_overrides
+        )
 
     def _create_checkpoint_engine_client(self, role, weights_getter=None):
         is_pp_src_rank = (
@@ -2337,6 +2369,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         self.opt_param_scheduler,
                         data_iterator,
                         num_microbatches,
+                        consumed_weight_version=self._consumed_weight_version(),
                     )
                     self._resident_sft_params_pending = resident_overlap and rollout_id + 1 < self.args.num_rollout
                 finally:
@@ -2776,6 +2809,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.opt_param_scheduler,
                     data_iterator,
                     num_microbatches,
+                    consumed_weight_version=self._consumed_weight_version(),
                 )
 
             self.prof.step(rollout_id=rollout_id)
@@ -2849,6 +2883,7 @@ class MegatronTrainRayActor(TrainRayActor):
                     self.opt_param_scheduler,
                     self.data_iterator,
                     self.num_microbatches,
+                    consumed_weight_version=self._consumed_weight_version(),
                 )
             self.prof.step(rollout_id=rollout_id)
             # [perf] Time actor spent waiting for TQ data (starvation).
