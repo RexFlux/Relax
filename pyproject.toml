@@ -13,7 +13,7 @@ tracing = [
 target-version = "py310"
 line-length = 119
 indent-width = 4
-extend-exclude = ["versioneer.py"]
+extend-exclude = ["versioneer.py", "relax/_version.py"]
 
 [tool.ruff.lint]
 select = [
@@ -62,7 +62,7 @@ select = [
     "UP009",
     "UP010",
     "UP011",
-    # "UP012",
+    "UP012",
     "UP013",
     "UP014",
     "UP017",
@@ -78,7 +78,7 @@ select = [
     # "UP028",
     "UP029",
     "UP030",
-    # "UP031",
+    "UP031",
     "UP032",
     "UP033",
     "UP034",
@@ -172,9 +172,9 @@ select = [
     "B015",
     "B016",
     # "B017",
-    # "B018",
+    "B018",
     # "B019",
-    # "B020",
+    "B020",
     "B021",
     "B022",
     "B025",
@@ -213,7 +213,7 @@ select = [
     "RUF009",
     # "RUF010",
     # "RUF013",
-    # "RUF015",
+    "RUF015",
     "RUF016",
     # "RUF017",
     "RUF018",
@@ -229,7 +229,7 @@ select = [
     # Refurb
     "FURB105",
     "FURB116",
-    # "FURB122",
+    "FURB122",
     "FURB129",
     "FURB132",
     # "FURB136",
@@ -246,7 +246,7 @@ select = [
     "FURB181",
     "FURB187",
     # "FURB188",
-    # "FURB192",
+    "FURB192",
 
     # Flake8-future-annotations
     "FA",
